@@ -64,7 +64,7 @@ deteksi\_kantuk\_uas/
 
 ├── requirements.txt         # Daftar pustaka/library Python
 
-├── Tugas\_Kecerdasan\_Buatan.ipynb  # Notebook pelatihan \& evaluasi model
+├── UAS_Kecerdasan_Buatan.ipynb  # Notebook pelatihan \& evaluasi model
 
 └── README.md                # Dokumentasi proyek
 
