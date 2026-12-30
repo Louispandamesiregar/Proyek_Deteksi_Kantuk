@@ -119,8 +119,35 @@ def crop_face(frame_gray, landmarks, img_w, img_h):
     face_norm = face_resized.astype("float32") / 255.0
     return np.expand_dims(face_norm, axis=(0, -1)), (crop_x1, crop_y1, crop_x2, crop_y2)
 
-def evaluate_drowsiness(ear_val, cnn_drowsy_prob, blink_left, blink_right,
-                        ear_threshold, cnn_threshold, decision_mode):
+# Preset parameter internal untuk 1 pengaturan general "Sensitivitas Deteksi"
+SENSITIVITY_PRESETS = {
+    "Rendah": {
+        "ear_threshold": 0.17,
+        "cnn_threshold": 0.75,
+        "blink_open_guard": 0.35,
+        "blink_closed_min": 0.50,
+        "alarm_limit": 14,
+    },
+    "Normal": {
+        "ear_threshold": 0.20,
+        "cnn_threshold": 0.65,
+        "blink_open_guard": 0.30,
+        "blink_closed_min": 0.45,
+        "alarm_limit": 10,
+    },
+    "Tinggi": {
+        "ear_threshold": 0.23,
+        "cnn_threshold": 0.55,
+        "blink_open_guard": 0.25,
+        "blink_closed_min": 0.38,
+        "alarm_limit": 6,
+    },
+}
+
+def evaluate_drowsiness(ear_val, cnn_drowsy_prob, blink_left, blink_right, preset):
+    ear_threshold = preset["ear_threshold"]
+    cnn_threshold = preset["cnn_threshold"]
+
     ear_drowsy = ear_val < ear_threshold
     cnn_drowsy = cnn_drowsy_prob >= cnn_threshold
 
@@ -128,51 +155,26 @@ def evaluate_drowsiness(ear_val, cnn_drowsy_prob, blink_left, blink_right,
     min_blink = min(blink_left, blink_right) if has_blink else None
 
     # Guard anti-false-positive: jika kedua mata masih terbuka lebar menurut MediaPipe blendshape
-    eyes_clearly_open = has_blink and (min_blink < 0.30)
+    eyes_clearly_open = has_blink and (min_blink < preset["blink_open_guard"])
     # Kondisi mata benar-benar terpejam rapat (menjaga deteksi saat CNN ragu/meleset)
     severe_ear_threshold = max(0.10, ear_threshold - 0.04)
-    eyes_strongly_closed = (ear_val < severe_ear_threshold) and (not has_blink or min_blink >= 0.45)
+    eyes_strongly_closed = (ear_val < severe_ear_threshold) and (
+        not has_blink or min_blink >= preset["blink_closed_min"]
+    )
 
-    if decision_mode == "Hybrid Cerdas (Rekomendasi)":
-        if eyes_strongly_closed:
-            return True, "Mata terpejam rapat"
-        if ear_drowsy and cnn_drowsy:
-            if eyes_clearly_open:
-                return False, "Mata masih terbuka (dicegah filter kedip)"
-            return True, "EAR + CNN sepakat"
-        if cnn_drowsy:
-            return False, "Hanya CNN (mata masih terbuka)"
-        if ear_drowsy:
-            return False, "Hanya EAR rendah (belum terkonfirmasi)"
-        return False, "Mata terbuka normal"
-
-    if decision_mode == "AND Ketat (EAR & CNN)":
-        if ear_drowsy and cnn_drowsy:
-            return True, "EAR + CNN sepakat"
-        if cnn_drowsy:
-            return False, "Hanya CNN (menunggu EAR)"
-        if ear_drowsy:
-            return False, "Hanya EAR (menunggu CNN)"
-        return False, "Mata terbuka normal"
-
-    if decision_mode == "Hanya EAR + Blink":
-        if eyes_strongly_closed or (ear_drowsy and (not has_blink or min_blink >= 0.40)):
-            return True, "Mata tertutup (EAR + Blink)"
-        if ear_drowsy and has_blink:
-            return False, "EAR rendah tapi mata masih terbuka"
-        return False, "Mata terbuka normal"
-
-    # Mode lama: OR (Sensitif)
+    if eyes_strongly_closed:
+        return True, "Mata terpejam rapat"
     if ear_drowsy and cnn_drowsy:
+        if eyes_clearly_open:
+            return False, "Mata masih terbuka (dicegah filter kedip)"
         return True, "EAR + CNN sepakat"
     if cnn_drowsy:
-        return True, "Hanya CNN (mode OR)"
+        return False, "Hanya CNN (mata masih terbuka)"
     if ear_drowsy:
-        return True, "Hanya EAR (mode OR)"
+        return False, "Hanya EAR rendah (belum terkonfirmasi)"
     return False, "Mata terbuka normal"
 
-def process_frame(frame_bgr, cnn_model, detector, ear_threshold, cnn_threshold,
-                  decision_mode, smoothers=None):
+def process_frame(frame_bgr, cnn_model, detector, preset, smoothers=None):
     h, w, _ = frame_bgr.shape
     rgb_frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
     gray_frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
@@ -221,10 +223,9 @@ def process_frame(frame_bgr, cnn_model, detector, ear_threshold, cnn_threshold,
                 cnn_drowsy_prob = raw_cnn_drowsy_prob
 
             is_drowsy, reason = evaluate_drowsiness(
-                ear_val, cnn_drowsy_prob, blink_left, blink_right,
-                ear_threshold, cnn_threshold, decision_mode
+                ear_val, cnn_drowsy_prob, blink_left, blink_right, preset
             )
-            cnn_label = "Drowsy" if cnn_drowsy_prob >= cnn_threshold else "Non Drowsy"
+            cnn_label = "Drowsy" if cnn_drowsy_prob >= preset["cnn_threshold"] else "Non Drowsy"
             blink_val = (blink_left + blink_right) / 2.0 if (
                 blink_left is not None and blink_right is not None
             ) else None
@@ -262,23 +263,25 @@ def process_frame(frame_bgr, cnn_model, detector, ear_threshold, cnn_threshold,
 st.title("🚗 Sistem Deteksi Kantuk Pengemudi Real-Time")
 st.markdown("Menggunakan metode **Hybrid MediaPipe Face Landmarker (EAR + Blink Blendshape) + CNN**.")
 
-# Sidebar pengaturan
-st.sidebar.header("⚙️ Pengaturan Sistem")
-mode = st.sidebar.radio("Pilih Mode Input:", ["Kamera Real-Time (Webcam)", "Unggah Gambar"])
-decision_mode = st.sidebar.selectbox(
-    "Logika Keputusan Hybrid:",
-    [
-        "Hybrid Cerdas (Rekomendasi)",
-        "AND Ketat (EAR & CNN)",
-        "Hanya EAR + Blink",
-        "OR Sensitif (Lama)",
-    ],
-    help="Mode lama (OR) sering memicu false positive saat mata sebenarnya terbuka. "
-         "Hybrid Cerdas memvalidasi prediksi CNN dengan EAR dan skor kedip mata MediaPipe."
+# Sidebar: hanya 1 pengaturan general
+st.sidebar.header("⚙️ Pengaturan")
+sensitivity = st.sidebar.select_slider(
+    "Sensitivitas Deteksi",
+    options=["Rendah", "Normal", "Tinggi"],
+    value="Normal",
+    help="Rendah: paling tahan terhadap deteksi palsu. "
+         "Normal: seimbang (direkomendasikan). "
+         "Tinggi: lebih cepat merespons mata menyipit."
 )
-ear_threshold = st.sidebar.slider("Ambang Batas EAR (Mata Menyipit)", 0.10, 0.35, 0.20, 0.01)
-cnn_threshold = st.sidebar.slider("Ambang Batas Prob. Kantuk CNN (%)", 50, 95, 65, 5) / 100.0
-alarm_limit = st.sidebar.slider("Jumlah Frame Berturut-turut untuk Alarm", 3, 30, 10, 1)
+preset = SENSITIVITY_PRESETS[sensitivity]
+alarm_limit = preset["alarm_limit"]
+
+# Pilihan mode input di halaman utama
+mode = st.radio(
+    "Mode Input:",
+    ["Kamera Real-Time (Webcam)", "Unggah Gambar"],
+    horizontal=True
+)
 
 # Muat model
 with st.spinner("Memuat model CNN & MediaPipe..."):
@@ -326,7 +329,7 @@ if mode == "Kamera Real-Time (Webcam)":
                 prev_time = curr_time
 
                 processed_frame, res = process_frame(
-                    frame, cnn_model, detector, ear_threshold, cnn_threshold, decision_mode, smoothers
+                    frame, cnn_model, detector, preset, smoothers
                 )
 
                 # Tampilkan FPS pada video
@@ -378,7 +381,7 @@ else:
         frame_bgr = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
 
         processed_frame, res = process_frame(
-            frame_bgr, cnn_model, detector, ear_threshold, cnn_threshold, decision_mode
+            frame_bgr, cnn_model, detector, preset
         )
         result_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
 
